@@ -186,11 +186,7 @@ fn tail(s: &str, lines: usize) -> String {
 }
 
 fn bin() -> PathBuf {
-    let mut p = std::env::current_exe().expect("test exe");
-    p.pop(); // deps/
-    p.pop(); // release/
-    p.push("essh");
-    p
+    PathBuf::from(env!("CARGO_BIN_EXE_essh"))
 }
 
 /// Are the demo containers up?

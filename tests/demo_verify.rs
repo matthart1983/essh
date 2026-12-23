@@ -52,16 +52,7 @@ const FLEET: [(&str, &str, &str, &str, &str); 11] = [
 const OFFLINE_HOST: &str = "staging-web-01";
 
 fn bin() -> PathBuf {
-    let mut p = std::env::current_exe().expect("test binary path");
-    p.pop();
-    if p.ends_with("deps") {
-        p.pop();
-    }
-    p.push("essh");
-    if p.exists() {
-        return p;
-    }
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/release/essh")
+    PathBuf::from(env!("CARGO_BIN_EXE_essh"))
 }
 
 fn fleet_available() -> bool {

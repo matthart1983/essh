@@ -9,10 +9,8 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use russh::keys::ssh_key::rand_core::OsRng;
-use russh::keys::Algorithm;
 use russh::server::{Auth, Msg, Server as _, Session};
-use russh::{server, Channel, ChannelId, CryptoVec};
+use russh::{server, Channel, ChannelId};
 use ssh_key::{LineEnding, PrivateKey};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -332,7 +330,7 @@ impl server::Handler for MockSshServer {
     async fn auth_publickey_offered(
         &mut self,
         _: &str,
-        _: &russh::keys::PublicKey,
+        _: server::PublicKeyOffer<'_>,
     ) -> Result<Auth, Self::Error> {
         Ok(Auth::Accept)
     }
@@ -340,7 +338,7 @@ impl server::Handler for MockSshServer {
     async fn auth_publickey(
         &mut self,
         _: &str,
-        _: &russh::keys::PublicKey,
+        _: server::VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
         Ok(Auth::Accept)
     }
@@ -348,9 +346,11 @@ impl server::Handler for MockSshServer {
     async fn channel_open_session(
         &mut self,
         _: Channel<Msg>,
+        reply: server::ChannelOpenHandle,
         _: &mut Session,
-    ) -> Result<bool, Self::Error> {
-        Ok(true)
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
+        Ok(())
     }
 
     async fn pty_request(
@@ -376,7 +376,7 @@ impl server::Handler for MockSshServer {
         session.request_success();
         session.data(
             channel,
-            CryptoVec::from_slice(b"mock-shell ready\r\nType exit to close\r\n"),
+            b"mock-shell ready\r\nType exit to close\r\n".to_vec(),
         )?;
         Ok(())
     }
@@ -388,13 +388,10 @@ impl server::Handler for MockSshServer {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         let text = String::from_utf8_lossy(data);
-        session.data(
-            channel,
-            CryptoVec::from(format!("mock-echo: {}", text).into_bytes()),
-        )?;
+        session.data(channel, format!("mock-echo: {}", text).into_bytes())?;
 
         if text.contains("exit") {
-            session.data(channel, CryptoVec::from_slice(b"bye\r\n"))?;
+            session.data(channel, b"bye\r\n".to_vec())?;
             session.exit_status_request(channel, 0)?;
             session.eof(channel)?;
             session.close(channel)?;
@@ -410,16 +407,16 @@ async fn spawn_mock_ssh_server() -> MockServerRuntime {
         .expect("bind mock ssh server");
     let port = listener.local_addr().expect("mock ssh local addr").port();
 
-    let config = Arc::new(russh::server::Config {
-        inactivity_timeout: Some(Duration::from_secs(30)),
-        auth_rejection_time: Duration::from_millis(50),
-        auth_rejection_time_initial: Some(Duration::from_millis(0)),
-        keys: vec![
-            russh::keys::PrivateKey::random(&mut OsRng, Algorithm::Ed25519)
-                .expect("generate host key"),
-        ],
-        ..Default::default()
-    });
+    let host_key = PrivateKey::random(&mut ssh_key::rand_core::OsRng, ssh_key::Algorithm::Ed25519)
+        .expect("generate host key")
+        .to_openssh(LineEnding::LF)
+        .expect("encode host key");
+    let mut config = russh::server::Config::default();
+    config.inactivity_timeout = Some(Duration::from_secs(30));
+    config.auth_rejection_time = Duration::from_millis(50);
+    config.auth_rejection_time_initial = Some(Duration::from_millis(0));
+    config.keys = vec![russh::keys::decode_secret_key(&host_key, None).expect("decode host key")];
+    let config = Arc::new(config);
 
     let (handle_tx, handle_rx) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(async move {
