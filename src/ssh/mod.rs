@@ -362,6 +362,21 @@ impl SshClient {
         Ok(handle)
     }
 
+    /// The signature hash to use with an RSA key, `None` for every other kind.
+    ///
+    /// `None` on an RSA key means SHA-1, which OpenSSH has refused by default
+    /// since 8.8. It is still what we send to a server that does not say what
+    /// it accepts, because the ones that stay silent predate SHA-2.
+    async fn rsa_hash(
+        handle: &Handle<ClientHandler>,
+        algorithm: russh::keys::Algorithm,
+    ) -> Result<Option<russh::keys::HashAlg>, SshError> {
+        if !algorithm.is_rsa() {
+            return Ok(None);
+        }
+        Ok(handle.best_supported_rsa_hash().await?.flatten())
+    }
+
     /// Check the server's key, then log in. In that order: a password sent to
     /// the wrong server is lost whether or not we hang up afterwards.
     ///
@@ -387,7 +402,8 @@ impl SshClient {
                 .success(),
             AuthMethod::KeyFile { path, passphrase } => {
                 let key = russh::keys::load_secret_key(path, passphrase.as_deref())?;
-                let key = PrivateKeyWithHashAlg::new(Arc::new(key), None);
+                let hash = Self::rsa_hash(handle, key.algorithm()).await?;
+                let key = PrivateKeyWithHashAlg::new(Arc::new(key), hash);
                 handle
                     .authenticate_publickey(&config.username, key)
                     .await
@@ -482,8 +498,9 @@ impl SshClient {
             let russh::keys::agent::AgentIdentity::PublicKey { key, .. } = identity else {
                 continue;
             };
+            let hash = Self::rsa_hash(handle, key.algorithm()).await?;
             let result = handle
-                .authenticate_publickey_with(username, key.clone(), None, &mut agent)
+                .authenticate_publickey_with(username, key.clone(), hash, &mut agent)
                 .await;
             match result {
                 Ok(r) if r.success() => return Ok(true),

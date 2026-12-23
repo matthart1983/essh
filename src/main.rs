@@ -3707,6 +3707,11 @@ fn prompt_key_passphrase(path: &Path) -> anyhow::Result<String> {
 }
 
 fn prompt_secret_from_tui(prompt: &str) -> anyhow::Result<String> {
+    prompt_from_tui(|| prompt_password(prompt))
+}
+
+/// Leave the TUI, ask something on the plain terminal, and come back.
+fn prompt_from_tui<T>(ask: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
     // Take stdin back from the event reader first. Without this the reader
     // thread consumes every keystroke, `prompt_password` never sees input,
     // and the app hangs on what looks like a blank screen — with no way out,
@@ -3720,7 +3725,20 @@ fn prompt_secret_from_tui(prompt: &str) -> anyhow::Result<String> {
     terminal::disable_raw_mode()?;
     io::stdout().execute(LeaveAlternateScreen)?;
 
-    prompt_password(prompt)
+    ask()
+}
+
+/// The first connection to a host. Asked before anything is sent to log in.
+fn ask_to_trust_from_tui(hostname: &str, port: u16, fingerprint: &str) -> anyhow::Result<bool> {
+    prompt_from_tui(|| {
+        println!("\nFirst connection to {hostname}:{port}.");
+        println!("  Host key: {fingerprint}");
+        print!("Trust this host? [y/N] ");
+        io::stdout().flush()?;
+        let mut answer = String::new();
+        io::stdin().read_line(&mut answer)?;
+        Ok(answer.trim().eq_ignore_ascii_case("y"))
+    })
 }
 
 fn prompt_key_passphrase_from_tui(path: &Path) -> anyhow::Result<String> {
@@ -4102,8 +4120,12 @@ async fn open_session_inner(
     // Kept for the failure message: the candidate list is what makes
     // "key auth failed" actionable rather than mysterious.
     let tried_auth = auth_candidates.clone();
-    let verifier =
-        hostkeys::StoredHostKeys::for_session(&config.general.tofu_policy, audit, &session_id);
+    let verifier = hostkeys::StoredHostKeys::for_session(
+        &config.general.tofu_policy,
+        audit,
+        &session_id,
+        ask_to_trust_from_tui,
+    );
     let mut connect_result = connect_session_with_auth_candidates(
         app,
         config,

@@ -1,9 +1,9 @@
 //! Who we agree to log in to.
 //!
 //! `ssh::SshClient` will not authenticate until a `HostKeyVerifier` has
-//! accepted the server's key. The two here read the trust store: one never
-//! asks (the TUI, reconnects, the fleet), the other prompts on the terminal
-//! (`essh connect`, in `main`).
+//! accepted the server's key. The one here reads the trust store for the TUI,
+//! reconnects and the fleet. `essh connect` has its own, in `main`, which can
+//! also ask about a changed key.
 //!
 //! Every failure refuses, including a trust store that cannot be opened.
 
@@ -14,9 +14,14 @@ use crate::cache::{CacheDb, CacheError, HostKeyStatus};
 use crate::config::TofuPolicy;
 use crate::ssh::{HostKeyVerifier, SshError};
 
+/// Shows a hostname, port and fingerprint, and returns whether to trust them.
+pub type AskToTrust = fn(&str, u16, &str) -> anyhow::Result<bool>;
+
 /// What to do with a host the store has no key for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 enum OnUnknown {
+    /// Ask the person at the keyboard, and record the key if they agree.
+    Ask(AskToTrust),
     /// Record the key and continue.
     Trust,
     /// Continue without recording it. A key recorded by a background sweep
@@ -25,7 +30,7 @@ enum OnUnknown {
     Refuse,
 }
 
-/// Checks the trust store and never prompts. A changed key is always refused.
+/// Checks the trust store. A changed key is always refused.
 pub struct StoredHostKeys<'a> {
     on_unknown: OnUnknown,
     audit: Option<(&'a AuditLogger, &'a str)>,
@@ -39,11 +44,13 @@ impl<'a> StoredHostKeys<'a> {
         policy: &TofuPolicy,
         audit: &'a AuditLogger,
         session_id: &'a str,
+        ask: AskToTrust,
     ) -> StoredHostKeys<'a> {
         StoredHostKeys {
             on_unknown: match policy {
                 TofuPolicy::Strict => OnUnknown::Refuse,
-                TofuPolicy::Prompt | TofuPolicy::Auto => OnUnknown::Trust,
+                TofuPolicy::Prompt => OnUnknown::Ask(ask),
+                TofuPolicy::Auto => OnUnknown::Trust,
             },
             audit: Some((audit, session_id)),
             db_path: None,
@@ -80,6 +87,19 @@ impl<'a> StoredHostKeys<'a> {
         self
     }
 
+    fn trust(
+        &self,
+        db: &CacheDb,
+        hostname: &str,
+        port: u16,
+        fingerprint: &str,
+    ) -> Result<(), SshError> {
+        db.trust_host(hostname, None, port, fingerprint, "ssh")
+            .map_err(store_error)?;
+        self.log(hostname, port, AuditEventType::HostKeyNewTrust, fingerprint);
+        Ok(())
+    }
+
     fn log(&self, hostname: &str, port: u16, event: AuditEventType, fingerprint: &str) {
         if let Some((audit, session_id)) = self.audit {
             audit.log_host_key_event(session_id, hostname, port, event, fingerprint);
@@ -108,12 +128,18 @@ impl HostKeyVerifier for StoredHostKeys<'_> {
                 Ok(())
             }
             HostKeyStatus::Unknown => match self.on_unknown {
-                OnUnknown::Trust => {
-                    db.trust_host(hostname, None, port, fingerprint, "ssh")
-                        .map_err(store_error)?;
-                    self.log(hostname, port, AuditEventType::HostKeyNewTrust, fingerprint);
-                    Ok(())
+                OnUnknown::Ask(ask) => {
+                    let agreed = ask(hostname, port, fingerprint)
+                        .map_err(|e| SshError::HostKey(format!("could not ask: {e}")))?;
+                    if agreed {
+                        return self.trust(&db, hostname, port, fingerprint);
+                    }
+                    self.log(hostname, port, AuditEventType::HostKeyRejected, fingerprint);
+                    Err(SshError::HostKey(format!(
+                        "not connected: the host key for {hostname}:{port} was not trusted"
+                    )))
                 }
+                OnUnknown::Trust => self.trust(&db, hostname, port, fingerprint),
                 OnUnknown::Allow => Ok(()),
                 OnUnknown::Refuse => {
                     self.log(hostname, port, AuditEventType::HostKeyRejected, fingerprint);
@@ -382,6 +408,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_default_policy_asks_before_the_password_is_sent() {
+        let server = TestServer::start().await;
+        let store = Store::new();
+        let audit = AuditLogger::new(PathBuf::new(), false);
+        let asking = |ask| {
+            StoredHostKeys::for_session(&TofuPolicy::default(), &audit, "s", ask)
+                .with_store(store.path.clone())
+        };
+
+        refusal(SshClient::connect(&server.config(), &asking(|_, _, _| Ok(false))).await);
+        refusal(
+            SshClient::connect(
+                &server.config(),
+                &asking(|_, _, _| Err(anyhow::anyhow!("no terminal"))),
+            )
+            .await,
+        );
+        assert_eq!(server.logins(), Vec::<String>::new());
+        assert_eq!(store.known(server.port), None);
+
+        SshClient::connect(&server.config(), &asking(|_, _, _| Ok(true)))
+            .await
+            .expect("agreed");
+        assert_eq!(store.known(server.port), Some(server.fingerprint.clone()));
+
+        SshClient::connect(&server.config(), &asking(|_, _, _| panic!("asked twice")))
+            .await
+            .expect("already trusted");
+    }
+
+    #[tokio::test]
     async fn a_jump_host_with_a_changed_key_gets_nothing() {
         let (jump, target) = (TestServer::start().await, TestServer::start().await);
         let store = Store::new();
@@ -479,11 +536,11 @@ mod tests {
         let audit = AuditLogger::new(PathBuf::new(), false);
         let strict = TofuPolicy::Strict;
         for v in [
-            StoredHostKeys::for_session(&strict, &audit, "s"),
+            StoredHostKeys::for_session(&strict, &audit, "s", |_, _, _| Ok(true)),
             StoredHostKeys::for_background(&strict),
             StoredHostKeys::for_reconnect(),
         ] {
-            assert_eq!(v.on_unknown, OnUnknown::Refuse);
+            assert!(matches!(v.on_unknown, OnUnknown::Refuse));
         }
     }
 }
