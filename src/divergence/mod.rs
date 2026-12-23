@@ -854,7 +854,7 @@ mod tests {
             auth,
             timeout: std::time::Duration::from_secs(5),
         };
-        let (session, _, _) = crate::ssh::SshClient::connect(&cfg)
+        let (session, _, _) = crate::ssh::SshClient::connect(&cfg, &crate::ssh::AcceptAnyHostKey)
             .await
             .expect("connect to the live host");
 

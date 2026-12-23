@@ -626,9 +626,10 @@ mod tests {
             auth,
             timeout: std::time::Duration::from_secs(5),
         };
-        let (session, _fp, _banner) = crate::ssh::SshClient::connect(&cfg)
-            .await
-            .expect("connect to the live host");
+        let (session, _fp, _banner) =
+            crate::ssh::SshClient::connect(&cfg, &crate::ssh::AcceptAnyHostKey)
+                .await
+                .expect("connect to the live host");
 
         let collector = HostMetricsCollector::new(60, 6);
 

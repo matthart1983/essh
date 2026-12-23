@@ -11,6 +11,7 @@ mod event;
 mod filetransfer;
 mod fleet;
 mod format;
+mod hostkeys;
 mod launcher;
 mod monitor;
 mod notify;
@@ -49,7 +50,7 @@ use diagnostics::DiagnosticsEngine;
 use event::{AppEvent, EventHandler};
 use notify::NotificationMatcher;
 use session::{Session, SessionState};
-use ssh::{AuthMethod, ConnectConfig, SshClient, SshError, SshSession};
+use ssh::{AuthMethod, ConnectConfig, HostKeyVerifier, SshClient, SshError, SshSession};
 use tui::{App, AppView, DashboardTab, HostDisplay, HostStatus, Notification};
 
 // ---------------------------------------------------------------------------
@@ -716,21 +717,16 @@ async fn connect_and_shell(
         connect_config.username, connect_config.hostname, connect_config.port
     );
 
-    let (mut session, fingerprint, banner) = SshClient::connect(&connect_config).await?;
-
-    // TOFU host key check
-    let db = CacheDb::open_default()?;
-    let status = db.check_host_key(&connect_config.hostname, connect_config.port, &fingerprint)?;
-    handle_tofu(
-        &db,
-        &connect_config,
-        &fingerprint,
-        &status,
+    // Asks about an unknown or changed key before anything is sent to log in.
+    let verifier = PromptingHostKeys {
         app_config,
         audit,
-        &session_id,
-    )?;
+        session_id: &session_id,
+    };
+    let (mut session, _fingerprint, banner) =
+        SshClient::connect(&connect_config, &verifier).await?;
 
+    let db = CacheDb::open_default()?;
     db.update_last_seen(&connect_config.hostname, connect_config.port)?;
 
     audit.log_auth_result(
@@ -1010,7 +1006,9 @@ async fn tui_main_loop(
             config.fleet.sample_concurrency.max(1),
             config.fleet.sample_processes,
         ),
-        fleet_pool: fleet::pool::FleetPool::new(),
+        fleet_pool: fleet::pool::FleetPool::new(std::sync::Arc::new(
+            hostkeys::StoredHostKeys::for_background(&config.general.tofu_policy),
+        )),
         fleet_sample_task: None,
         fleet_sample_refusal: None,
         broadcast_rx: None,
@@ -1541,6 +1539,16 @@ async fn tui_main_loop(
                             }
                             tui_state.reconnect_trackers[i] = None;
                             app.set_status(format!("Reconnected to {}", connect_config.hostname));
+                        }
+                        // Retrying cannot fix a wrong host key.
+                        Err(e) if is_host_key_refusal(&e) => {
+                            if let Some(session) = app.session_manager.sessions.get_mut(i) {
+                                session.state = SessionState::Disconnected {
+                                    reason: e.to_string(),
+                                };
+                            }
+                            tui_state.reconnect_trackers[i] = None;
+                            app.set_status(e.to_string());
                         }
                         Err(_) => {
                             // Will retry on next tick cycle
@@ -3699,6 +3707,11 @@ fn prompt_key_passphrase(path: &Path) -> anyhow::Result<String> {
 }
 
 fn prompt_secret_from_tui(prompt: &str) -> anyhow::Result<String> {
+    prompt_from_tui(|| prompt_password(prompt))
+}
+
+/// Leave the TUI, ask something on the plain terminal, and come back.
+fn prompt_from_tui<T>(ask: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
     // Take stdin back from the event reader first. Without this the reader
     // thread consumes every keystroke, `prompt_password` never sees input,
     // and the app hangs on what looks like a blank screen — with no way out,
@@ -3712,7 +3725,20 @@ fn prompt_secret_from_tui(prompt: &str) -> anyhow::Result<String> {
     terminal::disable_raw_mode()?;
     io::stdout().execute(LeaveAlternateScreen)?;
 
-    prompt_password(prompt)
+    ask()
+}
+
+/// The first connection to a host. Asked before anything is sent to log in.
+fn ask_to_trust_from_tui(hostname: &str, port: u16, fingerprint: &str) -> anyhow::Result<bool> {
+    prompt_from_tui(|| {
+        println!("\nFirst connection to {hostname}:{port}.");
+        println!("  Host key: {fingerprint}");
+        print!("Trust this host? [y/N] ");
+        io::stdout().flush()?;
+        let mut answer = String::new();
+        io::stdin().read_line(&mut answer)?;
+        Ok(answer.trim().eq_ignore_ascii_case("y"))
+    })
 }
 
 fn prompt_key_passphrase_from_tui(path: &Path) -> anyhow::Result<String> {
@@ -3822,6 +3848,7 @@ fn should_try_next_auth_candidate(err: &SshError) -> bool {
     matches!(err, SshError::Auth(_) | SshError::Key(_))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn connect_session_with_auth_candidates(
     app: &mut App,
     config: &AppConfig,
@@ -3830,6 +3857,7 @@ async fn connect_session_with_auth_candidates(
     port: u16,
     username: String,
     auth_candidates: Vec<AuthMethod>,
+    verifier: &dyn HostKeyVerifier,
 ) -> Result<(ConnectConfig, SshSession, String, Option<String>), SshError> {
     // With no key to offer, the loop below never runs and the function used
     // to return an *auth* error without touching the network — which sent the
@@ -3879,7 +3907,7 @@ async fn connect_session_with_auth_candidates(
             timeout: config.connect_timeout(),
         };
 
-        match connect_session_for_host(app, config, host, &connect_config).await {
+        match connect_session_for_host(app, config, host, &connect_config, verifier).await {
             Ok((ssh_session, fingerprint, banner)) => {
                 return Ok((connect_config, ssh_session, fingerprint, banner));
             }
@@ -3899,6 +3927,7 @@ async fn connect_session_for_host(
     config: &AppConfig,
     host: &HostDisplay,
     connect_config: &ConnectConfig,
+    verifier: &dyn HostKeyVerifier,
 ) -> Result<(SshSession, String, Option<String>), SshError> {
     let jump_host_name = config
         .hosts
@@ -3939,9 +3968,9 @@ async fn connect_session_for_host(
         };
 
         app.set_status(format!("Connecting via jump host {}...", jump_name));
-        SshClient::connect_via_jump(&jump_config, connect_config).await
+        SshClient::connect_via_jump(&jump_config, connect_config, verifier).await
     } else {
-        SshClient::connect(connect_config).await
+        SshClient::connect(connect_config, verifier).await
     }
 }
 
@@ -3950,10 +3979,10 @@ async fn connect_session_for_host(
 ///
 /// A session row is created before the connection is attempted, so every exit
 /// between that row and `SessionState::Active` has to dispose of it. Two did
-/// not: the `HostKeyStatus::Changed` branch returns `Ok(())` after refusing the
-/// connection, and every `?` between the row and the shell channel — opening
-/// the cache, the TOFU check, `terminal::size`, `open_shell` — leaves through
-/// the same gap. The result was a tab stuck on "Connecting" with a blank pane
+/// not: the changed-host-key branch, which used to return `Ok(())` after
+/// refusing the connection, and every `?` between the row and the shell
+/// channel — opening the cache, `terminal::size`, `open_shell` — leaves
+/// through the same gap. The result was a tab stuck on "Connecting" with a blank pane
 /// and no way out, which is what happened to the one session opened with Enter
 /// from the dashboard while the eight opened with F9 connected in a second.
 ///
@@ -4091,6 +4120,12 @@ async fn open_session_inner(
     // Kept for the failure message: the candidate list is what makes
     // "key auth failed" actionable rather than mysterious.
     let tried_auth = auth_candidates.clone();
+    let verifier = hostkeys::StoredHostKeys::for_session(
+        &config.general.tofu_policy,
+        audit,
+        &session_id,
+        ask_to_trust_from_tui,
+    );
     let mut connect_result = connect_session_with_auth_candidates(
         app,
         config,
@@ -4099,6 +4134,7 @@ async fn open_session_inner(
         host.port,
         user.clone(),
         auth_candidates,
+        &verifier,
     )
     .await;
 
@@ -4116,12 +4152,17 @@ async fn open_session_inner(
                     auth,
                     timeout: config.connect_timeout(),
                 };
-                connect_result =
-                    connect_session_for_host(app, config, host, &password_connect_config)
-                        .await
-                        .map(|(ssh_session, fingerprint, banner)| {
-                            (password_connect_config, ssh_session, fingerprint, banner)
-                        });
+                connect_result = connect_session_for_host(
+                    app,
+                    config,
+                    host,
+                    &password_connect_config,
+                    &verifier,
+                )
+                .await
+                .map(|(ssh_session, fingerprint, banner)| {
+                    (password_connect_config, ssh_session, fingerprint, banner)
+                });
             }
             Err(err) => {
                 let reason = format!("Password prompt failed: {}", err);
@@ -4138,63 +4179,8 @@ async fn open_session_inner(
 
     // Connect (directly or via jump host)
     match connect_result {
-        Ok((connect_config, mut ssh_session, fingerprint, banner)) => {
-            // TOFU check
+        Ok((connect_config, mut ssh_session, _fingerprint, banner)) => {
             let db = CacheDb::open_default()?;
-            let status =
-                db.check_host_key(&connect_config.hostname, connect_config.port, &fingerprint)?;
-            match status {
-                HostKeyStatus::Trusted | HostKeyStatus::Unknown => {
-                    if matches!(status, HostKeyStatus::Unknown) {
-                        db.trust_host(
-                            &connect_config.hostname,
-                            None,
-                            connect_config.port,
-                            &fingerprint,
-                            "ssh",
-                        )?;
-                    }
-                }
-                HostKeyStatus::Changed {
-                    old_fingerprint,
-                    old_last_seen,
-                } => {
-                    // Refuse. A changed host key is the signal that host key
-                    // verification exists to raise, and silently re-trusting
-                    // it — as this did — makes the whole mechanism
-                    // decorative. OpenSSH refuses here too, and so do we:
-                    // the old key must be removed deliberately, by a person
-                    // who has confirmed why it changed.
-                    audit.log_host_key_event(
-                        &session_id,
-                        &connect_config.hostname,
-                        connect_config.port,
-                        AuditEventType::HostKeyChanged,
-                        &fingerprint,
-                    );
-                    ssh_session.close().await.ok();
-                    app.set_status(format!(
-                        "REFUSED: host key for {} changed (last seen {}). \
-                         Known {}, offered {}. Confirm out of band, then \
-                         `essh hosts remove {}` to accept the new key.",
-                        connect_config.hostname,
-                        crate::format::relative_time(&old_last_seen),
-                        old_fingerprint,
-                        fingerprint,
-                        connect_config.hostname,
-                    ));
-                    tracing::error!(
-                        host = %connect_config.hostname,
-                        "{}",
-                        diagnose::explain_host_key_change(
-                            &old_fingerprint,
-                            &fingerprint,
-                            &connect_config.hostname
-                        )
-                    );
-                    return Ok(());
-                }
-            }
             db.update_last_seen(&connect_config.hostname, connect_config.port)?;
 
             // Set up diagnostics
@@ -4398,11 +4384,11 @@ async fn open_session_inner(
             };
             app.launcher.query.clear();
             refresh_launcher(app);
-            app.set_status(explain_connect_failure(
-                &user,
-                &host.hostname,
-                &e.to_string(),
-            ));
+            app.set_status(match &e {
+                // Already says what happened and what to do about it.
+                SshError::HostKey(why) => why.clone(),
+                _ => explain_connect_failure(&user, &host.hostname, &e.to_string()),
+            });
         }
     }
 
@@ -4491,7 +4477,8 @@ async fn reconnect_session(
     }
 
     // Connect
-    let (mut ssh_session, _fingerprint, banner) = SshClient::connect(connect_config).await?;
+    let (mut ssh_session, _fingerprint, banner) =
+        SshClient::connect(connect_config, &hostkeys::StoredHostKeys::for_reconnect()).await?;
 
     // Diagnostics
     let session_id = uuid::Uuid::new_v4().to_string();
@@ -4788,9 +4775,42 @@ fn key_to_bytes(key: crossterm::event::KeyEvent) -> Vec<u8> {
 // TOFU handling
 // ---------------------------------------------------------------------------
 
+/// `essh connect`: the one path with a terminal to ask on.
+struct PromptingHostKeys<'a> {
+    app_config: &'a AppConfig,
+    audit: &'a AuditLogger,
+    session_id: &'a str,
+}
+
+impl HostKeyVerifier for PromptingHostKeys<'_> {
+    fn verify(&self, hostname: &str, port: u16, fingerprint: &str) -> Result<(), SshError> {
+        let db = CacheDb::open_default().map_err(hostkeys::store_error)?;
+        let status = db
+            .check_host_key(hostname, port, fingerprint)
+            .map_err(hostkeys::store_error)?;
+        handle_tofu(
+            &db,
+            hostname,
+            port,
+            fingerprint,
+            &status,
+            self.app_config,
+            self.audit,
+            self.session_id,
+        )
+        .map_err(|e| SshError::HostKey(e.to_string()))
+    }
+}
+
+fn is_host_key_refusal(err: &anyhow::Error) -> bool {
+    matches!(err.downcast_ref::<SshError>(), Some(SshError::HostKey(_)))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_tofu(
     db: &CacheDb,
-    connect_config: &ConnectConfig,
+    hostname: &str,
+    port: u16,
     fingerprint: &str,
     status: &HostKeyStatus,
     app_config: &AppConfig,
@@ -4801,25 +4821,19 @@ fn handle_tofu(
         HostKeyStatus::Trusted => {
             audit.log_host_key_event(
                 session_id,
-                &connect_config.hostname,
-                connect_config.port,
+                hostname,
+                port,
                 AuditEventType::HostKeyVerified,
                 fingerprint,
             );
         }
         HostKeyStatus::Unknown => match app_config.general.tofu_policy {
             TofuPolicy::Auto => {
-                db.trust_host(
-                    &connect_config.hostname,
-                    None,
-                    connect_config.port,
-                    fingerprint,
-                    "ssh",
-                )?;
+                db.trust_host(hostname, None, port, fingerprint, "ssh")?;
                 audit.log_host_key_event(
                     session_id,
-                    &connect_config.hostname,
-                    connect_config.port,
+                    hostname,
+                    port,
                     AuditEventType::HostKeyNewTrust,
                     fingerprint,
                 );
@@ -4832,25 +4846,19 @@ fn handle_tofu(
                 let mut answer = String::new();
                 io::stdin().read_line(&mut answer)?;
                 if answer.trim().eq_ignore_ascii_case("y") {
-                    db.trust_host(
-                        &connect_config.hostname,
-                        None,
-                        connect_config.port,
-                        fingerprint,
-                        "ssh",
-                    )?;
+                    db.trust_host(hostname, None, port, fingerprint, "ssh")?;
                     audit.log_host_key_event(
                         session_id,
-                        &connect_config.hostname,
-                        connect_config.port,
+                        hostname,
+                        port,
                         AuditEventType::HostKeyNewTrust,
                         fingerprint,
                     );
                 } else {
                     audit.log_host_key_event(
                         session_id,
-                        &connect_config.hostname,
-                        connect_config.port,
+                        hostname,
+                        port,
                         AuditEventType::HostKeyRejected,
                         fingerprint,
                     );
@@ -4860,14 +4868,14 @@ fn handle_tofu(
             TofuPolicy::Strict => {
                 audit.log_host_key_event(
                     session_id,
-                    &connect_config.hostname,
-                    connect_config.port,
+                    hostname,
+                    port,
                     AuditEventType::HostKeyRejected,
                     fingerprint,
                 );
                 anyhow::bail!(
                     "Unknown host key for {}. Add it first (strict TOFU).",
-                    connect_config.hostname
+                    hostname
                 );
             }
         },
@@ -4877,8 +4885,8 @@ fn handle_tofu(
         } => {
             audit.log_host_key_event(
                 session_id,
-                &connect_config.hostname,
-                connect_config.port,
+                hostname,
+                port,
                 AuditEventType::HostKeyChanged,
                 fingerprint,
             );
@@ -4892,13 +4900,7 @@ fn handle_tofu(
             let mut answer = String::new();
             io::stdin().read_line(&mut answer)?;
             if answer.trim().eq_ignore_ascii_case("y") {
-                db.trust_host(
-                    &connect_config.hostname,
-                    None,
-                    connect_config.port,
-                    fingerprint,
-                    "ssh",
-                )?;
+                db.trust_host(hostname, None, port, fingerprint, "ssh")?;
             } else {
                 anyhow::bail!("Connection aborted — host key change rejected.");
             }
@@ -5645,6 +5647,7 @@ async fn diff_tag(
     let mut facts: std::collections::HashMap<String, divergence::HostFacts> =
         std::collections::HashMap::new();
     let mut unreachable: Vec<(String, String)> = Vec::new();
+    let verifier = hostkeys::StoredHostKeys::for_background(&config.general.tofu_policy);
 
     for entry in &members {
         let host = HostDisplay {
@@ -5673,7 +5676,7 @@ async fn diff_tag(
                 continue;
             }
         };
-        let session = match SshClient::connect(&cfg).await {
+        let session = match SshClient::connect(&cfg, &verifier).await {
             Ok((s, _, _)) => s,
             Err(e) => {
                 unreachable.push((entry.name.clone(), e.to_string()));
@@ -5827,11 +5830,15 @@ async fn run_on_group(
     // Resolved once: `config` is a borrow and cannot move into the tasks, and
     // a Duration is Copy.
     let connect_timeout = config.connect_timeout();
+    let verifier = std::sync::Arc::new(hostkeys::StoredHostKeys::for_background(
+        &config.general.tofu_policy,
+    ));
     let mut handles = Vec::new();
     for host in hosts {
         let user = user.clone();
         let auth = auth.clone();
         let cmd_str = cmd_str.clone();
+        let verifier = verifier.clone();
         handles.push(tokio::spawn(async move {
             let connect_config = ConnectConfig {
                 hostname: host.hostname.clone(),
@@ -5841,7 +5848,7 @@ async fn run_on_group(
                 timeout: connect_timeout,
             };
             let result: Result<(SshSession, String, Option<String>), _> =
-                SshClient::connect(&connect_config).await;
+                SshClient::connect(&connect_config, verifier.as_ref()).await;
             match result {
                 Ok((session, _, _)) => {
                     let channel_result = session.handle.channel_open_session().await;
