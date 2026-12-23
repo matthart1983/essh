@@ -182,7 +182,9 @@ mod tests {
             },
             timeout: Duration::from_secs(10),
         };
-        let (session, _fp, _banner) = SshClient::connect(&cfg).await.expect("connect");
+        let (session, _fp, _banner) = SshClient::connect(&cfg, &crate::ssh::AcceptAnyHostKey)
+            .await
+            .expect("connect");
         let engine = crate::diagnostics::DiagnosticsEngine::new("live", &cfg.hostname, 2222, None);
 
         spawn(&session.handle, &engine);

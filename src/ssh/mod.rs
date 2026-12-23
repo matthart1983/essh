@@ -87,6 +87,40 @@ impl fmt::Debug for AuthMethod {
     }
 }
 
+/// Decides whether the server that answered is the one we meant to reach.
+///
+/// Every connect function takes one, so no caller can log in to a server
+/// whose key nobody looked at.
+pub trait HostKeyVerifier: Send + Sync {
+    fn verify(&self, hostname: &str, port: u16, fingerprint: &str) -> Result<(), SshError>;
+}
+
+/// Accepts exactly one key: a second connection to a server already verified.
+struct PinnedHostKey<'a>(&'a str);
+
+impl HostKeyVerifier for PinnedHostKey<'_> {
+    fn verify(&self, hostname: &str, port: u16, fingerprint: &str) -> Result<(), SshError> {
+        if fingerprint == self.0 {
+            return Ok(());
+        }
+        Err(SshError::HostKey(format!(
+            "REFUSED: {hostname}:{port} offered {fingerprint}, but this session is with {}",
+            self.0
+        )))
+    }
+}
+
+/// Live tests run against throwaway hosts.
+#[cfg(test)]
+pub struct AcceptAnyHostKey;
+
+#[cfg(test)]
+impl HostKeyVerifier for AcceptAnyHostKey {
+    fn verify(&self, _: &str, _: u16, _: &str) -> Result<(), SshError> {
+        Ok(())
+    }
+}
+
 pub struct ClientHandler {
     host_key_fingerprint: Arc<Mutex<Option<String>>>,
     server_banner: Arc<Mutex<Option<String>>>,
@@ -101,6 +135,9 @@ pub struct ClientHandler {
 impl client::Handler for ClientHandler {
     type Error = SshError;
 
+    /// Records the key; the decision is `SshClient::verify_and_login`'s, before
+    /// anything is sent to authenticate. Not made here because it may prompt,
+    /// and this runs inside the connect timeout.
     fn check_server_key(
         &mut self,
         server_public_key: &russh::keys::PublicKeyOrCertificate,
@@ -186,6 +223,8 @@ pub struct SshSession {
     pub handle: Arc<Handle<ClientHandler>>,
     #[allow(dead_code)]
     session_id: String,
+    /// The key this session verified. The forwarding connection must match.
+    host_key: String,
     pub jump_host: Option<String>,
     /// A second connection, used only for remote (`-R`) forwards.
     ///
@@ -222,7 +261,8 @@ impl SshSession {
         let mut link = self.forwarding.lock().await;
         if link.is_none() {
             let routes = Arc::new(crate::portfwd::remote::Router::default());
-            let handle = SshClient::connect_for_forwarding(config, routes.clone()).await?;
+            let handle =
+                SshClient::connect_for_forwarding(config, routes.clone(), &self.host_key).await?;
             *link = Some(ForwardingLink { handle, routes });
         }
         let link = link.as_mut().expect("just opened");
@@ -286,9 +326,11 @@ impl SshClient {
     async fn connect_for_forwarding(
         config: &ConnectConfig,
         routes: Arc<crate::portfwd::remote::Router>,
+        host_key: &str,
     ) -> Result<Handle<ClientHandler>, SshError> {
+        let host_key_fingerprint = Arc::new(Mutex::new(None));
         let handler = ClientHandler {
-            host_key_fingerprint: Arc::new(Mutex::new(None)),
+            host_key_fingerprint: host_key_fingerprint.clone(),
             server_banner: Arc::new(Mutex::new(None)),
             forwards: routes,
         };
@@ -310,6 +352,33 @@ impl SshClient {
             ))
         })??;
 
+        Self::verify_and_login(
+            &mut handle,
+            config,
+            &host_key_fingerprint,
+            &PinnedHostKey(host_key),
+        )
+        .await?;
+        Ok(handle)
+    }
+
+    /// Check the server's key, then log in. In that order: a password sent to
+    /// the wrong server is lost whether or not we hang up afterwards.
+    ///
+    /// The only place that authenticates.
+    async fn verify_and_login(
+        handle: &mut Handle<ClientHandler>,
+        config: &ConnectConfig,
+        offered: &Mutex<Option<String>>,
+        verifier: &dyn HostKeyVerifier,
+    ) -> Result<String, SshError> {
+        let fingerprint = offered
+            .lock()
+            .await
+            .take()
+            .ok_or_else(|| SshError::HostKey("No host key fingerprint captured".into()))?;
+        verifier.verify(&config.hostname, config.port, &fingerprint)?;
+
         let authenticated = match &config.auth {
             AuthMethod::Password(pw) => handle
                 .authenticate_password(&config.username, pw)
@@ -325,20 +394,20 @@ impl SshClient {
                     .map_err(SshError::Russh)?
                     .success()
             }
-            AuthMethod::Agent => {
-                Self::authenticate_with_agent(&mut handle, &config.username).await?
-            }
+            AuthMethod::Agent => Self::authenticate_with_agent(handle, &config.username).await?,
         };
         if !authenticated {
-            return Err(SshError::Auth(
-                "the forwarding connection could not authenticate".into(),
-            ));
+            return Err(SshError::Auth(format!(
+                "Authentication failed on {}",
+                config.hostname
+            )));
         }
-        Ok(handle)
+        Ok(fingerprint)
     }
 
     pub async fn connect(
         config: &ConnectConfig,
+        verifier: &dyn HostKeyVerifier,
     ) -> Result<(SshSession, String, Option<String>), SshError> {
         let ssh_config = Arc::new(client::Config::default());
 
@@ -368,37 +437,8 @@ impl SshClient {
             }
         };
 
-        let authenticated = match &config.auth {
-            AuthMethod::Password(pw) => {
-                let result = handle
-                    .authenticate_password(&config.username, pw)
-                    .await
-                    .map_err(SshError::Russh)?;
-                result.success()
-            }
-            AuthMethod::KeyFile { path, passphrase } => {
-                let key = russh::keys::load_secret_key(path, passphrase.as_deref())?;
-                let key = PrivateKeyWithHashAlg::new(Arc::new(key), None);
-                let result = handle
-                    .authenticate_publickey(&config.username, key)
-                    .await
-                    .map_err(SshError::Russh)?;
-                result.success()
-            }
-            AuthMethod::Agent => {
-                Self::authenticate_with_agent(&mut handle, &config.username).await?
-            }
-        };
-
-        if !authenticated {
-            return Err(SshError::Auth("Authentication failed".into()));
-        }
-
-        let fingerprint = host_key_fingerprint
-            .lock()
-            .await
-            .take()
-            .ok_or_else(|| SshError::HostKey("No host key fingerprint captured".into()))?;
+        let fingerprint =
+            Self::verify_and_login(&mut handle, config, &host_key_fingerprint, verifier).await?;
 
         let banner = server_banner.lock().await.take();
 
@@ -408,6 +448,7 @@ impl SshClient {
             SshSession {
                 handle: Arc::new(handle),
                 session_id,
+                host_key: fingerprint.clone(),
                 jump_host: None,
                 forwarding: Arc::new(Mutex::new(None)),
             },
@@ -460,9 +501,10 @@ impl SshClient {
     pub async fn connect_via_jump(
         jump_config: &ConnectConfig,
         target_config: &ConnectConfig,
+        verifier: &dyn HostKeyVerifier,
     ) -> Result<(SshSession, String, Option<String>), SshError> {
         // Connect to the jump host first
-        let (jump_session, _jump_fp, _jump_banner) = Self::connect(jump_config).await?;
+        let (jump_session, _jump_fp, _jump_banner) = Self::connect(jump_config, verifier).await?;
 
         // Open a direct-tcpip channel through the jump host to the target
         let forwarded_channel = jump_session
@@ -521,37 +563,9 @@ impl SshClient {
         let ssh_config = Arc::new(client::Config::default());
         let mut handle = client::connect_stream(ssh_config, stream, handler).await?;
 
-        let authenticated = match &target_config.auth {
-            AuthMethod::Password(pw) => handle
-                .authenticate_password(&target_config.username, pw)
-                .await
-                .map_err(SshError::Russh)?
-                .success(),
-            AuthMethod::KeyFile { path, passphrase } => {
-                let key = russh::keys::load_secret_key(path, passphrase.as_deref())?;
-                let key = PrivateKeyWithHashAlg::new(Arc::new(key), None);
-                handle
-                    .authenticate_publickey(&target_config.username, key)
-                    .await
-                    .map_err(SshError::Russh)?
-                    .success()
-            }
-            AuthMethod::Agent => {
-                Self::authenticate_with_agent(&mut handle, &target_config.username).await?
-            }
-        };
-
-        if !authenticated {
-            return Err(SshError::Auth(
-                "Authentication failed on target host".into(),
-            ));
-        }
-
-        let fingerprint = host_key_fingerprint
-            .lock()
-            .await
-            .take()
-            .ok_or_else(|| SshError::HostKey("No host key fingerprint captured".into()))?;
+        let fingerprint =
+            Self::verify_and_login(&mut handle, target_config, &host_key_fingerprint, verifier)
+                .await?;
 
         let banner = server_banner.lock().await.take();
         let session_id = uuid::Uuid::new_v4().to_string();
@@ -560,6 +574,7 @@ impl SshClient {
             SshSession {
                 handle: Arc::new(handle),
                 session_id,
+                host_key: fingerprint.clone(),
                 jump_host: Some(jump_config.hostname.clone()),
                 forwarding: Arc::new(Mutex::new(None)),
             },
@@ -808,7 +823,7 @@ mod connect_timeout_tests {
         };
 
         let started = std::time::Instant::now();
-        let result = SshClient::connect(&config).await;
+        let result = SshClient::connect(&config, &AcceptAnyHostKey).await;
         let elapsed = started.elapsed();
 
         // `SshSession` is not Debug, so match rather than unwrap_err.

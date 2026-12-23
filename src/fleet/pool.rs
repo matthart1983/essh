@@ -35,7 +35,7 @@ use std::sync::Arc;
 use russh::client::Handle;
 use tokio::sync::Mutex;
 
-use crate::ssh::{AuthMethod, ClientHandler, ConnectConfig, SshClient};
+use crate::ssh::{AuthMethod, ClientHandler, ConnectConfig, HostKeyVerifier, SshClient};
 
 /// How a host is addressed in the pool. Name alone is not enough: two config
 /// entries can point at one machine on different ports.
@@ -70,14 +70,17 @@ impl Auth {
     }
 }
 
-#[derive(Default)]
 pub struct FleetPool {
+    verifier: Arc<dyn HostKeyVerifier>,
     warm: Arc<Mutex<HashMap<String, Arc<Handle<ClientHandler>>>>>,
 }
 
 impl FleetPool {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(verifier: Arc<dyn HostKeyVerifier>) -> Self {
+        Self {
+            verifier,
+            warm: Arc::default(),
+        }
     }
 
     pub async fn forget(&self, hostname: &str, port: u16) {
@@ -87,6 +90,7 @@ impl FleetPool {
     /// A cheap clone that a spawned task can own.
     pub fn share(&self) -> Self {
         Self {
+            verifier: self.verifier.clone(),
             warm: self.warm.clone(),
         }
     }
@@ -100,8 +104,9 @@ impl FleetPool {
         // host would open two connections and keep the later one, which costs
         // a handshake and nothing else; holding the lock across a connect
         // would stall every other host behind the slowest one.
-        let (session, _fingerprint, _banner) =
-            SshClient::connect(cfg).await.map_err(|e| e.to_string())?;
+        let (session, _fingerprint, _banner) = SshClient::connect(cfg, self.verifier.as_ref())
+            .await
+            .map_err(|e| e.to_string())?;
         let handle = session.handle.clone();
         self.warm.lock().await.insert(k, handle.clone());
         Ok(handle)

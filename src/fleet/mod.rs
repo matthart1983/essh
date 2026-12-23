@@ -308,7 +308,7 @@ mod live {
             return;
         }
 
-        let pool = FleetPool::new();
+        let pool = FleetPool::new(std::sync::Arc::new(crate::ssh::AcceptAnyHostKey));
         let mut sampler = FleetSampler::new(Duration::from_millis(1), 8, 8);
         let names: Vec<String> = FLEET.iter().map(|(n, _)| n.to_string()).collect();
 
@@ -379,7 +379,7 @@ mod live {
             eprintln!("SKIP: fixture fleet not up");
             return;
         }
-        let pool = FleetPool::new();
+        let pool = FleetPool::new(std::sync::Arc::new(crate::ssh::AcceptAnyHostKey));
         let c = cfg(FLEET[0].1);
 
         let first = Instant::now();
@@ -458,7 +458,9 @@ mod remote_forward_live {
             }
         });
 
-        let (session, _, _) = SshClient::connect(&cfg()).await.expect("connect");
+        let (session, _, _) = SshClient::connect(&cfg(), &crate::ssh::AcceptAnyHostKey)
+            .await
+            .expect("connect");
         let counter = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
 
         // Port 0 asks the server to choose, so the test cannot collide with
@@ -529,7 +531,9 @@ mod remote_forward_live {
             eprintln!("SKIP: fixture fleet not up");
             return;
         }
-        let (session, _, _) = SshClient::connect(&cfg()).await.expect("connect");
+        let (session, _, _) = SshClient::connect(&cfg(), &crate::ssh::AcceptAnyHostKey)
+            .await
+            .expect("connect");
         let counter = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let bound = session
             .request_remote_forward(&cfg(), "localhost", 0, "127.0.0.1", 9, counter)
@@ -613,7 +617,9 @@ mod pty_attribution_live {
             return;
         }
 
-        let (session, _, _) = SshClient::connect(&cfg()).await.expect("connect");
+        let (session, _, _) = SshClient::connect(&cfg(), &crate::ssh::AcceptAnyHostKey)
+            .await
+            .expect("connect");
 
         // A real interactive shell, as a session has.
         let mut shell = session
@@ -674,7 +680,7 @@ mod pty_attribution_live {
         );
 
         let mut sampler = super::sampler::FleetSampler::new(Duration::from_millis(1), 4, 8);
-        let pool = super::pool::FleetPool::new();
+        let pool = super::pool::FleetPool::new(std::sync::Arc::new(crate::ssh::AcceptAnyHostKey));
         let cmd = sampler.due(&["db-01".into()], std::time::Instant::now())[0]
             .command
             .clone();
