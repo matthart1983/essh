@@ -25,8 +25,7 @@ path = "src/main.rs"
 
 [dependencies]
 # SSH
-russh = "0.55"
-russh-keys = "0.46"
+russh = "0.67"
 
 # Async runtime
 tokio = { version = "1", features = ["full"] }
@@ -67,7 +66,7 @@ unicode-width = "0.2"
 
 [dev-dependencies]
 portable-pty = "0.9"
-ssh-key = { version = "0.6", features = ["ed25519", "getrandom"] }
+ssh-key = { version = "0.6", features = ["ed25519", "encryption", "getrandom"] }
 strip-ansi-escapes = "0.2"
 tempfile = "3"
 vt100 = "0.16"

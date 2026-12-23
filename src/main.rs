@@ -389,9 +389,13 @@ async fn run_command(cmd: Commands, config: AppConfig) -> anyhow::Result<()> {
                     AuthMethod::KeyFile { passphrase, .. } => passphrase,
                     _ => unreachable!("key auth resolution must return a keyfile"),
                 };
-                let key = russh_keys::load_secret_key(&path, passphrase.as_deref())?;
-                let key_type = format!("{:?}", key);
-                let key_type_short = key_type.split('(').next().unwrap_or("unknown").to_string();
+                let key = russh::keys::load_secret_key(&path, passphrase.as_deref())?;
+                let key_type = format!("{:?}", key.algorithm());
+                let key_type_short = key_type
+                    .split([' ', '('])
+                    .next()
+                    .unwrap_or("unknown")
+                    .to_string();
                 db.add_key(
                     &key_name,
                     &path.to_string_lossy(),

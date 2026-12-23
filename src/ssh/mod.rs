@@ -103,9 +103,10 @@ impl client::Handler for ClientHandler {
 
     fn check_server_key(
         &mut self,
-        server_public_key: &ssh_key::PublicKey,
+        server_public_key: &russh::keys::PublicKeyOrCertificate,
     ) -> impl Future<Output = Result<bool, Self::Error>> + Send {
         let fingerprint = server_public_key
+            .public_key()
             .fingerprint(ssh_key::HashAlg::Sha256)
             .to_string();
         let fp_store = self.host_key_fingerprint.clone();
@@ -143,6 +144,7 @@ impl client::Handler for ClientHandler {
         connected_port: u32,
         _originator_address: &str,
         _originator_port: u32,
+        reply: client::ChannelOpenHandle,
         _session: &mut client::Session,
     ) -> Result<(), Self::Error> {
         match self
@@ -151,6 +153,7 @@ impl client::Handler for ClientHandler {
             .await
         {
             Some(route) => {
+                reply.accept().await;
                 // Detached: this callback runs on the connection's event
                 // loop, and proxying inline would stall every other channel
                 // on the connection for the life of one TCP conversation.
@@ -164,9 +167,11 @@ impl client::Handler for ClientHandler {
                 tracing::debug!(
                     address = connected_address,
                     port = connected_port,
-                    "forwarded channel with no route; closing"
+                    "forwarded channel with no route; refusing"
                 );
-                let _ = channel.close().await;
+                reply
+                    .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                    .await;
             }
         }
         Ok(())
@@ -431,7 +436,11 @@ impl SshClient {
             return Err(SshError::Auth("No keys found in ssh-agent".into()));
         }
 
-        for key in &identities {
+        for identity in &identities {
+            // Certificates were never offered here; plain keys only.
+            let russh::keys::agent::AgentIdentity::PublicKey { key, .. } = identity else {
+                continue;
+            };
             let result = handle
                 .authenticate_publickey_with(username, key.clone(), None, &mut agent)
                 .await;
